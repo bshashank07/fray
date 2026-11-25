@@ -1,0 +1,9 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Build and test output
+/bin/
+*.test
+*.out

@@ -1,0 +1,25 @@
+# Local development database for Fray.
+#
+# The credentials below are for local development only and must never be
+# reused elsewhere. The port is published on 127.0.0.1, so PostgreSQL is
+# reachable from this machine only. To expose it more widely, set
+# FRAY_POSTGRES_BIND explicitly (for example FRAY_POSTGRES_BIND=0.0.0.0).
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: fray
+      POSTGRES_PASSWORD: fray
+      POSTGRES_DB: fray
+    ports:
+      - "${FRAY_POSTGRES_BIND:-127.0.0.1}:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fray -d fray"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:
