@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -90,9 +91,17 @@ type Claim struct {
 	Payload  json.RawMessage
 }
 
-// DefaultCompletionTimeout is the default server-enforced limit on a
-// completion transaction. See WithCompletionTimeout.
-const DefaultCompletionTimeout = 5 * time.Second
+const (
+	// DefaultCompletionTimeout is the default server-enforced limit on a
+	// completion transaction. See WithCompletionTimeout.
+	DefaultCompletionTimeout = 5 * time.Second
+
+	// MaxCompletionTimeout is the largest completion timeout PostgreSQL
+	// accepts: transaction_timeout is an integer number of milliseconds, at
+	// most 2147483647 (about 24.8 days). Larger values are rejected by the
+	// server, which would make every completion fail.
+	MaxCompletionTimeout = math.MaxInt32 * time.Millisecond
+)
 
 // Store provides job operations on a PostgreSQL connection pool.
 type Store struct {
@@ -113,11 +122,18 @@ func New(pool *pgxpool.Pool) *Store {
 // are limited to d by PostgreSQL itself (transaction_timeout, set locally to
 // that transaction only). If a worker stalls while holding the job's row
 // lock, the server terminates its session after d, releasing the lock, so
-// the job can be reclaimed once its lease has expired. d must be at least
-// one millisecond, and should be well below the lease duration.
+// the job can be reclaimed once its lease has expired. d is sent to
+// PostgreSQL in whole milliseconds; that value must be between 1 and
+// 2147483647 (MaxCompletionTimeout). It should also be well below the lease
+// duration.
 func (s *Store) WithCompletionTimeout(d time.Duration) (*Store, error) {
-	if d < time.Millisecond {
+	// Validate exactly the value CompleteJob will send.
+	switch ms := d.Milliseconds(); {
+	case ms < 1:
 		return nil, fmt.Errorf("completion timeout must be at least 1ms, got %v", d)
+	case ms > math.MaxInt32:
+		return nil, fmt.Errorf("completion timeout must be at most %dms (PostgreSQL's transaction_timeout limit), got %dms",
+			int64(math.MaxInt32), ms)
 	}
 	c := *s
 	c.completionTimeout = d

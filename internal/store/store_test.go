@@ -565,10 +565,43 @@ func TestStalledCompletionReleasesLockAfterTimeout(t *testing.T) {
 }
 
 func TestWithCompletionTimeoutRejectsInvalidValues(t *testing.T) {
-	for _, d := range []time.Duration{0, -time.Second, time.Microsecond} {
+	for _, d := range []time.Duration{
+		0, -time.Second, time.Microsecond,
+		store.MaxCompletionTimeout + time.Millisecond, // 2147483648ms
+		10000 * time.Hour,
+	} {
 		if _, err := store.New(nil).WithCompletionTimeout(d); err == nil {
 			t.Errorf("WithCompletionTimeout(%v) succeeded, want error", d)
 		}
+	}
+}
+
+func TestWithCompletionTimeoutAcceptsBoundaries(t *testing.T) {
+	if got := store.MaxCompletionTimeout.Milliseconds(); got != 2147483647 {
+		t.Fatalf("MaxCompletionTimeout = %dms, want 2147483647ms", got)
+	}
+	for _, d := range []time.Duration{time.Millisecond, store.MaxCompletionTimeout} {
+		if _, err := store.New(nil).WithCompletionTimeout(d); err != nil {
+			t.Errorf("WithCompletionTimeout(%v): %v", d, err)
+		}
+	}
+}
+
+// The largest accepted timeout must also be accepted by PostgreSQL itself,
+// so a completion using it succeeds.
+func TestCompleteJobWithMaxCompletionTimeout(t *testing.T) {
+	base, pool := newStore(t)
+	s, err := base.WithCompletionTimeout(store.MaxCompletionTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, s, "k1", `{}`)
+	c := mustClaim(t, s, "w1")
+	if err := s.CompleteJob(ctx, c, "done"); err != nil {
+		t.Fatalf("CompleteJob with MaxCompletionTimeout: %v", err)
+	}
+	if n := testdb.CountEffects(t, pool, c.JobID); n != 1 {
+		t.Errorf("effects = %d, want 1", n)
 	}
 }
 

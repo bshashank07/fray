@@ -7,7 +7,8 @@
 //	FRAY_LEASE_DURATION  job lease, Go duration syntax (default "30s")
 //	FRAY_POLL_INTERVAL   idle poll interval (default "500ms")
 //	FRAY_COMPLETION_TIMEOUT  server-enforced limit on each completion
-//	                     transaction; must be shorter than the lease (default "5s")
+//	                     transaction; shorter than the lease and at most
+//	                     2147483647ms (default "5s")
 package main
 
 import (

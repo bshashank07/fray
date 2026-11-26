@@ -54,6 +54,29 @@ func TestNewValidatesConfig(t *testing.T) {
 	}
 }
 
+// With a lease long enough that the "shorter than the lease" check passes,
+// the worker must still refuse a completion timeout PostgreSQL cannot accept,
+// at construction time, before it polls for any job.
+func TestNewRejectsCompletionTimeoutBeyondPostgresLimit(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := worker.Config{
+		ID:            "w",
+		LeaseDuration: 10000 * time.Hour, // longer than both timeouts below
+		PollInterval:  time.Second,
+	}
+
+	cfg.CompletionTimeout = store.MaxCompletionTimeout + time.Millisecond
+	_, err := worker.New(store.New(nil), cfg, log)
+	if err == nil || !strings.Contains(err.Error(), "transaction_timeout") {
+		t.Errorf("New with %v: err = %v, want PostgreSQL limit error", cfg.CompletionTimeout, err)
+	}
+
+	cfg.CompletionTimeout = store.MaxCompletionTimeout
+	if _, err := worker.New(store.New(nil), cfg, log); err != nil {
+		t.Errorf("New with %v: %v", cfg.CompletionTimeout, err)
+	}
+}
+
 func TestProcessCompactsWithoutDecoding(t *testing.T) {
 	cases := map[string]struct{ in, want string }{
 		"whitespace":       {`{ "b": 2, "a": [1, 2] }`, `{"b":2,"a":[1,2]}`},
