@@ -330,64 +330,6 @@ The local MVP has no authentication, so it must not be reachable from other mach
 
 Not addressed yet (required before any public deployment; see SECURITY.md): authentication, rate limiting, TLS, least-privilege database roles, and per-request database timeouts for the API.
 
-## GitHub Commit Strategy — Important
+## 14. Development Process
 
-The project owner wants a genuine, consistent GitHub
-contribution history throughout development.
-
-Do NOT wait until the entire project is finished to commit.
-
-### Commit Frequency
-- Break large milestones into small, logical changes.
-- Propose a commit whenever a meaningful, tested unit
-  of work is completed.
-- Prefer several focused commits throughout development
-  instead of one massive commit at the end.
-- Commit regularly as real progress is made.
-- Never create filler commits to inflate activity.
-- Never manipulate timestamps or backdate commits.
-
-### Git Identity
-- Use my configured Git author name and email.
-- Do not replace my Git identity with an AI identity.
-- Follow my configured AI attribution preferences.
-- Do not claim that work was unaided if disclosure
-  is required by an employer, course, or project.
-
-### Before Every Commit
-1. Show me which files changed.
-2. Summarize the completed functionality.
-3. Run the relevant tests.
-4. Propose a short, meaningful commit message.
-5. Ask for my approval.
-6. Commit only after approval.
-
-### Pushing to GitHub
-- Suggest pushing completed commits regularly.
-- Ask before pushing.
-- Never force-push or rewrite history without approval.
-- Never commit secrets or credentials.
-
-### Role of Each Assistant
-Claude Code:
-- Implement approved changes.
-- Suggest commit boundaries as work progresses.
-- Create commits only after approval.
-
-Codex:
-- Independently review code and tests.
-- Identify issues before important commits.
-- Do not create commits unless explicitly requested.
-
-
-## Repository Safety
-
-- Never delete Docker volumes, reset databases, or remove
-  user data without explicit approval.
-- Never modify Git history or manipulate commit timestamps.
-- Never commit or push without approval.
-- Keep changes small, tested, and logically grouped.
-- Verify important behavior independently.
-- Follow DESIGN.md and SECURITY.md.
-- Document known limitations instead of claiming
-  unimplemented security protections.
+Git, review, and repository-safety rules for contributors and AI assistants are in [AGENTS.md](AGENTS.md) (identical to CLAUDE.md).

@@ -11,9 +11,6 @@ It uses a PostgreSQL-backed job queue, concurrent workers,
 and controlled failures to test job recovery, idempotency,
 and fault tolerance.
 
-The goal is to build a technically strong portfolio project
-for SWE, backend, and cloud engineering internships.
-
 ## Required Reading
 - DESIGN.md — architecture, schema, job lifecycle, failure model.
 - SECURITY.md — security and reliability standards.
@@ -118,12 +115,12 @@ Report what passed, what failed, and what remains untested.
   test: add worker recovery tests
   fix: prevent duplicate job effects
 
-## GitHub Commit Strategy — Important
+## Commit Practices
 
-The project owner wants a genuine, consistent GitHub
-contribution history throughout development.
-
-Do NOT wait until the entire project is finished to commit.
+Commit small, meaningful, independently tested units of work
+as development progresses, each with the project owner's
+approval. Do not hold back a whole milestone for one large
+commit, and do not split work artificially.
 
 ### Commit Frequency
 - Break large milestones into small, logical changes.
@@ -132,7 +129,7 @@ Do NOT wait until the entire project is finished to commit.
 - Prefer several focused commits throughout development
   instead of one massive commit at the end.
 - Commit regularly as real progress is made.
-- Never create filler commits to inflate activity.
+- Never create empty or filler commits.
 - Never manipulate timestamps or backdate commits.
 
 ### Git Identity
@@ -176,15 +173,10 @@ Codex:
 - Do not create commits unless explicitly requested.
 
 ## Current Milestone
-Milestone 1:
-- Start PostgreSQL using Docker Compose.
-- Connect Go to PostgreSQL.
-- Implement POST /jobs.
-- Store submitted jobs in PostgreSQL.
-- Implement one basic worker.
-- Add automated tests.
+Milestone 1 (PostgreSQL job queue, HTTP API, one worker,
+automated tests) is complete.
 
-Do not implement later milestones until approved.
+Do not start Milestone 2 or later milestones until approved.
 
 
 ## Repository Safety
