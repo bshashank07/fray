@@ -293,7 +293,7 @@ Only one third-party dependency: `github.com/jackc/pgx/v5` (with `pgxpool`).
 
 - Integration tests run against real PostgreSQL from Docker Compose; the database is not mocked.
 - Each test gets its own uniquely named schema (created, migrated, and dropped by `internal/testdb`), so tests and packages run in parallel without sharing state.
-- Lease expiry is simulated by moving `lease_until` into the past (`testdb.ExpireLease`), never by sleeping. Test leases are long (minutes) so they never expire by accident on slow CI machines.
+- Lease expiry is simulated by moving `lease_until` into the past (`testdb.ExpireLease`), never by sleeping. Test leases are long (minutes) so they never expire by accident on slow CI machines. The exception is the crash experiment (§14), which uses a real 2s lease and waits for PostgreSQL's clock to pass it.
 - One test must observe real expiry: a completion blocked on the row lock while the lease expires. It waits about one second and synchronizes on PostgreSQL's lock state (`pg_blocking_pids`), not on sleeps.
 - A stalled completion is simulated with a test-only hook (`export_test.go`) that blocks `CompleteJob` right after it takes the row lock. The test shows that, with no effective timeout, the expired job cannot be reclaimed, and that with a 300ms timeout the server ends the transaction and the job is recovered with exactly one effect. It waits for that outcome by polling with a generous deadline, not with fixed sleeps.
 - Transaction failures are injected with a test-schema-only trigger that makes the effect `INSERT` fail after the status `UPDATE`; the test checks that everything rolled back and the job is recovered normally.
@@ -356,9 +356,24 @@ Worker processes started by tests connect through `testdb.NewWithURL`:
 
 - The URL sets `search_path` to the test's own schema. `search_path` only selects which schema **unqualified** SQL uses. Fray's SQL is all unqualified, so the worker reads and writes the test's tables.
 - Before any process uses the URL, a preflight check connects with it and verifies that `current_schema()` is the test schema.
+- The harness also starts every worker with `FRAY_REQUIRE_SCHEMA` set to the test schema. Every new connection the worker opens must have exactly that schema as its effective search path (`current_schemas(false)`). Requiring it *alone*, not just first, means a schema later on the path, such as `public`, cannot satisfy a name the test schema lacks. The check runs in pgxpool's `AfterConnect`, so replacement connections are checked before they enter the pool, too. If the first connection fails the check, the worker exits before migrating or claiming anything; a later failing connection fails only the operation that needed it. The harness waits, with a deadline, for the worker's log line confirming the check. `FRAY_REQUIRE_SCHEMA` is an ordinary worker setting in both builds, not part of fault injection.
 - `search_path` is **not a security boundary**. The shared local development role (`fray`) can still reach other schemas, including the default `public` tables, with schema-qualified names. Per-test schemas keep tests from colliding; they do not isolate untrusted code.
 
-Every database operation made by `internal/testdb` (schema setup, migration, helper queries, teardown) and by the worker-process tests in `cmd/worker` runs under a deadline, so a query blocked inside PostgreSQL fails the test instead of hanging it. Operations made by other packages' tests through the store's own pool are not individually bounded and rely on `go test`'s overall timeout. The harness stops and reaps every worker process it started before the test schema is dropped.
+Every database operation made by `internal/testdb` (schema setup, migration, helper queries, teardown) and by the worker-process tests in `cmd/worker` runs under a deadline, so a query blocked inside PostgreSQL fails the test instead of hanging it. Operations made by other packages' tests through the store's own pool are not individually bounded and rely on `go test`'s overall timeout. The harness stops and reaps every worker process it started before the test schema is dropped, including when an assertion fails, and it only ever signals processes it started.
+
+### Experiment: crash after claim (`TestCrashAfterClaimRecoversOnNextAttempt`)
+
+Each step waits on an observable condition, never on a fixed sleep:
+
+1. The test submits one job through the store.
+2. Worker A (a `faultinject` build, `FRAY_FAULT_POINT=after-claim`, 2s lease, 1s completion timeout) claims it. The harness waits for A's marker and checks the job ID, attempt 1, worker ID and PID.
+3. From its own connection, the harness confirms the claim is committed: the job is `processing` on attempt 1, leased by A, with no effect. It records the lease deadline and checks, by PostgreSQL's clock, that this is A's 2s lease and is still live.
+4. The harness sends SIGKILL to A and checks that A's wait status says it was killed by SIGKILL. The job is unchanged, with the same lease deadline and no effect.
+5. The harness polls `lease_until < now()`, the same test the claim query uses, until the lease has expired by PostgreSQL's clock (bounded to the lease plus 15s). It fails if the lease changes meanwhile.
+6. Only then does it start worker B, a normal build without fault injection.
+7. B completes the job on attempt 2, and exactly one effect is recorded, with the expected result.
+
+This experiment shows recovery from a crash after the claim. It does not cover crashes during completion, a stalled worker whose lease expires while it is still running, or more than two workers. Those are later steps.
 
 ## 15. Development Process
 

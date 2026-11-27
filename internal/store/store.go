@@ -142,7 +142,18 @@ func (s *Store) WithCompletionTimeout(d time.Duration) (*Store, error) {
 
 // Open creates a connection pool and verifies that the database is reachable.
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, databaseURL)
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("create pool: %w", err)
+	}
+	return OpenConfig(ctx, cfg)
+}
+
+// OpenConfig is Open with a parsed pool configuration, for callers that set
+// pool hooks such as AfterConnect. The ping opens a first connection, so a
+// failing AfterConnect makes OpenConfig fail.
+func OpenConfig(ctx context.Context, cfg *pgxpool.Config) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create pool: %w", err)
 	}

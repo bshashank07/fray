@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -213,12 +214,26 @@ func createJob(t *testing.T, pool *pgxpool.Pool, key string) int64 {
 }
 
 // waitForStatus waits up to 30s, including time spent inside queries, for
-// the job to reach want.
+// the job to reach want. Workers never exit on their own, so if w exits
+// first the wait stops at once and the failure reports how it exited.
 func waitForStatus(t *testing.T, pool *pgxpool.Pool, id int64, want store.Status, w *workerProc) {
 	t.Helper()
 	c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	go func() {
+		select {
+		case <-w.done:
+			cancel()
+		case <-c.Done():
+		}
+	}()
 	if err := pollStatus(c, pool, id, want); err != nil {
+		select {
+		case <-w.done:
+			t.Fatalf("worker exited unexpectedly (%v) before job %d was %s\nworker output:\n%s",
+				w.waitErr, id, want, w.output())
+		default:
+		}
 		t.Fatalf("%v\nworker output:\n%s", err, w.output())
 	}
 }
@@ -260,6 +275,7 @@ type markerLine struct {
 // for the whole life of the process; one goroutine owns cmd.Wait.
 type workerProc struct {
 	cmd     *exec.Cmd
+	schema  string // the schema the worker was told to require
 	markers chan markerLine
 	done    chan struct{} // closed after cmd.Wait returns
 	waitErr error
@@ -272,18 +288,31 @@ type workerProc struct {
 	scanErr error
 }
 
-func startWorker(t *testing.T, bin, url, id, faultPoint string) *workerProc {
+// startWorker starts bin as a worker connected with url, which must come from
+// testdb.NewWithURL. The worker is told to require the URL's schema
+// (FRAY_REQUIRE_SCHEMA), so it checks current_schema() itself and exits
+// before migrating or claiming anything if it would use another schema. env
+// adds or overrides settings (for duplicate keys, the last value wins).
+func startWorker(t *testing.T, bin, url, id, faultPoint string, env ...string) *workerProc {
+	t.Helper()
+	return launchWorker(t, bin, url, schemaOf(t, url), id, faultPoint, env...)
+}
+
+// launchWorker is startWorker with the required schema given explicitly, for
+// tests that hand the worker a URL it must refuse.
+func launchWorker(t *testing.T, bin, url, schema, id, faultPoint string, env ...string) *workerProc {
 	t.Helper()
 	cmd := exec.Command(bin)
 	// An explicit environment: nothing is inherited from the test process.
-	cmd.Env = []string{
+	cmd.Env = append([]string{
 		"DATABASE_URL=" + url,
+		"FRAY_REQUIRE_SCHEMA=" + schema,
 		"FRAY_WORKER_ID=" + id,
 		"FRAY_LEASE_DURATION=5m",
 		"FRAY_POLL_INTERVAL=50ms",
 		"FRAY_COMPLETION_TIMEOUT=5s",
 		"FRAY_FAULT_POINT=" + faultPoint,
-	}
+	}, env...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -292,6 +321,7 @@ func startWorker(t *testing.T, bin, url, id, faultPoint string) *workerProc {
 		t.Fatal(err)
 	}
 	w := newWorkerProc(cmd)
+	w.schema = schema
 
 	drained := make(chan struct{})
 	go func() {
@@ -313,6 +343,20 @@ func startWorker(t *testing.T, bin, url, id, faultPoint string) *workerProc {
 		}
 	})
 	return w
+}
+
+// schemaOf returns the search_path schema of a testdb.NewWithURL URL.
+func schemaOf(t *testing.T, rawURL string) string {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("parse worker URL: %v", err)
+	}
+	s := u.Query().Get("search_path")
+	if !strings.HasPrefix(s, "fray_test_") || strings.ContainsAny(s, ", ") {
+		t.Fatalf("worker URL must select exactly one test schema (from testdb.NewWithURL), got search_path %q", s)
+	}
+	return s
 }
 
 func newWorkerProc(cmd *exec.Cmd) *workerProc {
@@ -390,6 +434,79 @@ func (w *workerProc) stop(t *testing.T) error {
 	case <-time.After(10 * time.Second):
 		w.kill()
 		return errors.New("worker did not exit within 10s of SIGTERM")
+	}
+}
+
+// sigkill sends SIGKILL to this harness-started worker, waits up to timeout
+// for it to be reaped, and fails the test unless the process was ended by
+// that signal. A worker that had already exited is a failure too: the
+// experiment would not be testing a crash.
+func (w *workerProc) sigkill(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-w.done:
+		t.Fatalf("worker exited before it could be killed: %v\n%s", w.waitErr, w.output())
+	default:
+	}
+	if err := w.cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatalf("send SIGKILL to pid %d: %v", w.cmd.Process.Pid, err)
+	}
+	select {
+	case <-w.done:
+	case <-time.After(timeout):
+		t.Fatalf("pid %d not reaped within %v of SIGKILL", w.cmd.Process.Pid, timeout)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(w.waitErr, &exitErr) {
+		t.Fatalf("worker exit = %v, want termination by SIGKILL", w.waitErr)
+	}
+	ws, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("worker exit = %v, want termination by SIGKILL", w.waitErr)
+	}
+}
+
+// requireSchemaVerified waits, up to timeout, for the worker's log line
+// saying its first connection passed the FRAY_REQUIRE_SCHEMA check for the
+// test schema. The worker writes it before migrating or claiming anything.
+func (w *workerProc) requireSchemaVerified(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	want := ` msg="database schema verified" schema=` + w.schema
+	w.waitForLine(t, timeout, "schema verification for "+w.schema,
+		func(line string) bool { return strings.HasSuffix(line, want) })
+}
+
+// waitForLine waits, up to timeout, until the worker's stderr has a line for
+// which match is true. Output reaches the harness through a pipe and a
+// reader goroutine, so a line can arrive after the database already shows
+// the work it describes; polling with a deadline avoids that race. Once the
+// worker has exited, its output is complete and is checked one last time.
+func (w *workerProc) waitForLine(t *testing.T, timeout time.Duration, what string, match func(string) bool) {
+	t.Helper()
+	has := func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for _, line := range w.lines {
+			if match(line) {
+				return true
+			}
+		}
+		return false
+	}
+	deadline := time.After(timeout)
+	for !has() {
+		select {
+		case <-w.done:
+			if has() {
+				return
+			}
+			t.Fatalf("worker exited (%v) without logging %s:\n%s", w.waitErr, what, w.output())
+		case <-w.scanFailed:
+			t.Fatalf("reading worker stderr failed before %s was logged: %v\n%s", what, w.scanError(), w.output())
+		case <-deadline:
+			t.Fatalf("worker did not log %s within %v:\n%s", what, timeout, w.output())
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 
@@ -495,6 +612,7 @@ func TestTaggedWorkerExitsWhenMarkerCannotBeWritten(t *testing.T) {
 	cmd := exec.Command(buildWorker(t, "faultinject"))
 	cmd.Env = []string{
 		"DATABASE_URL=" + url,
+		"FRAY_REQUIRE_SCHEMA=" + schemaOf(t, url),
 		"FRAY_WORKER_ID=mute-worker",
 		"FRAY_LEASE_DURATION=5m",
 		"FRAY_POLL_INTERVAL=50ms",

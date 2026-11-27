@@ -9,6 +9,12 @@
 //	FRAY_COMPLETION_TIMEOUT  server-enforced limit on each completion
 //	                     transaction; shorter than the lease and at most
 //	                     2147483647ms (default "5s")
+//	FRAY_REQUIRE_SCHEMA  if set, every database connection must have exactly
+//	                     this schema as its effective search path
+//	                     (current_schemas(false)); checked on each new
+//	                     connection, and the worker exits if its first
+//	                     connection fails, before it migrates or claims
+//	                     anything
 package main
 
 import (
@@ -20,6 +26,9 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"fray/internal/store"
 	"fray/internal/worker"
@@ -51,11 +60,16 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
-	pool, err := store.Open(ctx, dbURL)
+	requiredSchema := os.Getenv("FRAY_REQUIRE_SCHEMA")
+	pool, err := openPool(ctx, dbURL, requiredSchema)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
+	if requiredSchema != "" {
+		// openPool's ping made a first connection, which passed the check.
+		log.Info("database schema verified", "schema", requiredSchema)
+	}
 	if err := store.Migrate(ctx, pool); err != nil {
 		return err
 	}
@@ -65,6 +79,56 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	return w.Run(ctx)
+}
+
+// openPool opens the worker's connection pool. If requiredSchema is set,
+// every new connection must pass checkSchema before it enters the pool, so a
+// connection opened later (after a failure, or as the pool grows) is checked
+// too. A failing first connection makes openPool fail, before the worker
+// migrates or claims anything; a later one fails only the operation that
+// asked for it.
+func openPool(ctx context.Context, dbURL, requiredSchema string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	if requiredSchema != "" {
+		cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			return checkSchema(ctx, conn, requiredSchema)
+		}
+	}
+	return store.OpenConfig(ctx, cfg)
+}
+
+// schemaCheckTimeout bounds each FRAY_REQUIRE_SCHEMA check.
+const schemaCheckTimeout = 10 * time.Second
+
+// checkSchema fails unless the connection's effective search path, the
+// existing schemas that unqualified SQL such as Fray's can resolve to
+// (current_schemas(false)), is exactly want. Requiring want alone, not just
+// first, means no other schema (such as public) can satisfy an unqualified
+// name that want lacks.
+//
+// The implicit schemas are not listed: pg_catalog holds only system objects,
+// and pg_temp exists only after a session creates temporary objects, which
+// Fray never does (and none exist when a connection is new).
+//
+// This is schema selection, not access control: it confirms where the
+// worker reads and writes, not what the database role is allowed to reach.
+func checkSchema(ctx context.Context, conn *pgx.Conn, want string) error {
+	ctx, cancel := context.WithTimeout(ctx, schemaCheckTimeout)
+	defer cancel()
+	var path []string
+	if err := conn.QueryRow(ctx, `SELECT current_schemas(false)::text[]`).Scan(&path); err != nil {
+		return fmt.Errorf("check database schema: %w", err)
+	}
+	switch {
+	case len(path) == 0:
+		return fmt.Errorf("no schema on search_path exists; FRAY_REQUIRE_SCHEMA is %q", want)
+	case len(path) != 1 || path[0] != want:
+		return fmt.Errorf("search_path resolves to schemas %q, want only %q (FRAY_REQUIRE_SCHEMA)", path, want)
+	}
+	return nil
 }
 
 func configFromEnv() (worker.Config, error) {
