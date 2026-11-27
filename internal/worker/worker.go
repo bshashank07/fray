@@ -39,6 +39,18 @@ type Config struct {
 	// LeaseDuration, so that a stalled worker's row lock is released no
 	// later than roughly when its lease expires.
 	CompletionTimeout time.Duration
+	// Hooks are fault-injection points for tests. They are all nil in a
+	// production build (see cmd/worker), and nil hooks do nothing.
+	Hooks Hooks
+}
+
+// Hooks are optional callbacks at fixed points in RunOnce, used only to
+// inject faults in tests. A hook may block; when it returns, RunOnce stops
+// if ctx has been cancelled.
+type Hooks struct {
+	// AfterClaim runs after the claim has been committed, before the job is
+	// processed or completed.
+	AfterClaim func(ctx context.Context, c store.Claim)
 }
 
 // Worker processes jobs one at a time.
@@ -106,6 +118,14 @@ func (w *Worker) RunOnce(ctx context.Context) (claimed bool, err error) {
 	}
 	log := w.log.With("job", c.JobID, "attempt", c.Attempt)
 	log.Info("job claimed")
+
+	if h := w.cfg.Hooks.AfterClaim; h != nil {
+		h(ctx, c)
+		if err := ctx.Err(); err != nil {
+			// Stopped at the fault point: abandon the job, like a crash.
+			return true, err
+		}
+	}
 
 	result, err := Process(c.Payload)
 	if err != nil {

@@ -330,6 +330,36 @@ The local MVP has no authentication, so it must not be reachable from other mach
 
 Not addressed yet (required before any public deployment; see SECURITY.md): authentication, rate limiting, TLS, least-privilege database roles, and per-request database timeouts for the API.
 
-## 14. Development Process
+## 14. Fault Injection (test builds only)
+
+Milestone 2 stops real worker processes at named points. The mechanism is split so that a production binary cannot be told to fault:
+
+- `internal/worker` has `Config.Hooks`, callbacks at fixed points in `RunOnce`. They are nil unless set, and nil hooks do nothing.
+- Only `cmd/worker/fault_on.go`, compiled solely with `go build -tags faultinject`, reads `FRAY_FAULT_POINT` and installs hooks. In a normal build, `cmd/worker/fault_off.go` returns no hooks and the variable is never read. A test checks that the normal binary contains none of the fault-injection strings, and that it processes jobs normally even with `FRAY_FAULT_POINT` set.
+- An unknown fault point makes the tagged worker exit with an error, so a misspelled experiment fails instead of silently running without its fault.
+
+Supported fault points:
+
+| Point | Where the worker pauses |
+| --- | --- |
+| `after-claim` | After the claim has committed, before the job is processed or completed |
+
+At a fault point, the tagged worker writes one JSON line to stderr and blocks until it is stopped:
+
+```json
+{"fray_fault":"after-claim","job_id":1,"attempt":1,"worker_id":"w-a","pid":4242}
+```
+
+The harness waits for this line instead of sleeping, so it acts on the process at exactly that point. On SIGKILL the process dies there. On SIGTERM it abandons the job unprocessed. Either way the job is left `processing` under its lease, to be recovered by another worker.
+
+Worker processes started by tests connect through `testdb.NewWithURL`:
+
+- The URL sets `search_path` to the test's own schema. `search_path` only selects which schema **unqualified** SQL uses. Fray's SQL is all unqualified, so the worker reads and writes the test's tables.
+- Before any process uses the URL, a preflight check connects with it and verifies that `current_schema()` is the test schema.
+- `search_path` is **not a security boundary**. The shared local development role (`fray`) can still reach other schemas, including the default `public` tables, with schema-qualified names. Per-test schemas keep tests from colliding; they do not isolate untrusted code.
+
+Every database operation made by `internal/testdb` (schema setup, migration, helper queries, teardown) and by the worker-process tests in `cmd/worker` runs under a deadline, so a query blocked inside PostgreSQL fails the test instead of hanging it. Operations made by other packages' tests through the store's own pool are not individually bounded and rely on `go test`'s overall timeout. The harness stops and reaps every worker process it started before the test schema is dropped.
+
+## 15. Development Process
 
 Git, review, and repository-safety rules for contributors and AI assistants are in [AGENTS.md](AGENTS.md) (identical to CLAUDE.md).

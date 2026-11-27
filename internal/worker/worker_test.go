@@ -3,6 +3,7 @@ package worker_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -249,4 +250,90 @@ func TestRunProcessesQueueAndStops(t *testing.T) {
 	if effects != n {
 		t.Errorf("effects = %d, want %d", effects, n)
 	}
+}
+
+// The AfterClaim hook runs once, after the claim is committed and before the
+// job is processed or completed. When it returns normally, the job completes.
+func TestAfterClaimHookRunsBetweenClaimAndProcessing(t *testing.T) {
+	pool := testdb.New(t)
+	t.Parallel()
+	s := store.New(pool)
+	job, _, err := s.CreateJob(ctx, "k1", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var calls []store.Claim
+	w := newHookedWorker(t, s, worker.Hooks{AfterClaim: func(ctx context.Context, c store.Claim) {
+		calls = append(calls, c)
+		got, err := s.GetJob(ctx, c.JobID)
+		if err != nil {
+			t.Errorf("GetJob in hook: %v", err)
+			return
+		}
+		if got.Status != store.StatusProcessing || got.AttemptCount != 1 {
+			t.Errorf("in hook: job = %s attempt %d, want processing attempt 1 (claim committed)", got.Status, got.AttemptCount)
+		}
+		if n := testdb.CountEffects(t, pool, c.JobID); n != 0 {
+			t.Errorf("in hook: effects = %d, want 0 (not yet processed)", n)
+		}
+	}})
+
+	if claimed, err := w.RunOnce(ctx); !claimed || err != nil {
+		t.Fatalf("RunOnce = %v, %v; want true, nil", claimed, err)
+	}
+	if len(calls) != 1 || calls[0].JobID != job.ID || calls[0].Attempt != 1 {
+		t.Fatalf("hook calls = %+v, want one call for job %d attempt 1", calls, job.ID)
+	}
+	if n := testdb.CountEffects(t, pool, job.ID); n != 1 {
+		t.Errorf("effects after RunOnce = %d, want 1", n)
+	}
+}
+
+// If the worker is stopped while blocked in the hook, it abandons the job:
+// nothing is processed, and the job stays processing for later recovery.
+func TestAfterClaimHookStopAbandonsJob(t *testing.T) {
+	pool := testdb.New(t)
+	t.Parallel()
+	s := store.New(pool)
+	job, _, err := s.CreateJob(ctx, "k1", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	w := newHookedWorker(t, s, worker.Hooks{AfterClaim: func(ctx context.Context, _ store.Claim) {
+		cancel()     // a stop signal arrives while paused at the fault point
+		<-ctx.Done() // the hook blocks until the worker is stopped
+	}})
+
+	claimed, err := w.RunOnce(runCtx)
+	if !claimed || !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunOnce = %v, %v; want true, context.Canceled", claimed, err)
+	}
+	got, err := s.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != store.StatusProcessing || got.AttemptCount != 1 {
+		t.Errorf("job = %s attempt %d, want processing attempt 1", got.Status, got.AttemptCount)
+	}
+	if n := testdb.CountEffects(t, pool, job.ID); n != 0 {
+		t.Errorf("effects = %d, want 0", n)
+	}
+}
+
+func newHookedWorker(t *testing.T, s *store.Store, h worker.Hooks) *worker.Worker {
+	t.Helper()
+	w, err := worker.New(s, worker.Config{
+		ID:                "test-worker",
+		LeaseDuration:     5 * time.Minute,
+		PollInterval:      time.Second,
+		CompletionTimeout: 5 * time.Second,
+		Hooks:             h,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
 }

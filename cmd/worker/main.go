@@ -45,6 +45,11 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Always empty in a normal build; only a -tags faultinject build can
+	// return hooks (see fault_on.go).
+	if cfg.Hooks, err = faultHooks(log, cfg.ID); err != nil {
+		return err
+	}
 
 	pool, err := store.Open(ctx, dbURL)
 	if err != nil {

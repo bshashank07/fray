@@ -151,6 +151,7 @@ How Milestone 1 meets this gate (details in DESIGN.md §6, §7 and §13):
 | Private local infrastructure | API on `127.0.0.1`; PostgreSQL port bound to `127.0.0.1`; wider exposure only via `FRAY_ADDR` / `FRAY_POSTGRES_BIND` | `cmd/api` tests; `docker-compose.yml` |
 | Resource limits | 1 MiB body, 64 KiB headers, header/read/write/idle timeouts | `TestStalledRequestBodyTimesOut` |
 | Transaction correctness | Effect and completion in one transaction; lease checked with `clock_timestamp()` under the row lock; attempt fencing; schema `CHECK` on lease fields | `internal/store` tests |
+| Fault injection kept out of production | `FRAY_FAULT_POINT` is read only in a `-tags faultinject` test build; the normal build contains no fault-injection code. Never build or deploy a `faultinject` binary outside tests | `TestFaultCodeOnlyInTaggedBuild`, `TestNormalWorkerIgnoresFaultPoint` |
 | Stalled transactions | Completion transactions limited by PostgreSQL `transaction_timeout` (transaction-local, default 5s, `FRAY_COMPLETION_TIMEOUT`, must be shorter than the lease and within PostgreSQL's 2147483647 ms limit); a hung worker's lock is released by the server | `TestStalledCompletionReleasesLockAfterTimeout` |
 | Secrets | No real credentials; `.env` ignored by Git; `.env.example` holds only the local-development `fray`/`fray` credentials that match `docker-compose.yml` | `.gitignore`, `.env.example` |
 | Dependencies | One direct dependency (`pgx/v5`); `govulncheck ./...` run before review | Reported in review notes |
